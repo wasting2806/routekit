@@ -29,6 +29,8 @@ class ProfileTests(unittest.TestCase):
 
     def test_rejects_incomplete_or_ambiguous_upstream(self):
         for text in ["<html>error</html>", BASE.replace("[Rule]", "[Rule]\n[Rule]"),
+                     BASE + "  [MITM]  ", BASE + "[Unexpected]", BASE + "CA-P12 = test",
+                     BASE.replace("bypass-tun = ", "bypass-tun\n"),
                      BASE.replace("[General]", "[General]\nupdate-url = https://example.invalid"),
                      BASE.replace("bypass-tun = ", "bypass-tun = 0.0.0.0/0,"),
                      BASE.replace("FINAL,direct", "FINAL,PROXY")]:
@@ -78,6 +80,13 @@ class ProfileTests(unittest.TestCase):
                     load_domains(REVISION)
         with patch("update.fetch", return_value="license changed"), self.assertRaises(ValueError):
             load_domains(REVISION)
+
+    def test_missing_baseline_blocks_download(self):
+        with tempfile.TemporaryDirectory() as directory, patch("update.fetch") as fetch, \
+                patch("update.OUTPUT", Path(directory) / "missing.conf"):
+            with self.assertRaisesRegex(ValueError, "last verified"):
+                refresh()
+            fetch.assert_not_called()
 
     def test_failed_refresh_preserves_previous_profile(self):
         with tempfile.TemporaryDirectory() as directory:

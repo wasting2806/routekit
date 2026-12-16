@@ -1,0 +1,17 @@
+{
+  "routes": [
+    "10.10.10.30/32",
+    "192.168.1.0/24"
+  ],
+  "remove_exclusions": [
+    "10.0.0.0/8",
+    "192.168.0.0/16"
+  ],
+  "domain_lists": [
+    "openai",
+    "anthropic",
+    "google-deepmind",
+    "github"
+  ],
+  "update_host": "rules.577748.xyz"
+}

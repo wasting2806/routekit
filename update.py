@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import ipaddress
+from itertools import chain
 import json
 from pathlib import Path
 import re
@@ -10,65 +11,74 @@ import urllib.request
 
 UPSTREAM = "Johnshall/Shadowrocket-ADBlock-Rules-Forever"
 DOMAIN_UPSTREAM = "v2fly/domain-list-community"
-DOMAIN_LISTS = ("openai", "anthropic", "google-deepmind", "github")
+ROOT = Path(__file__).resolve().parent
+CONFIG = json.loads((ROOT / "profile.json").read_text(encoding="utf-8"))
+DOMAIN_LISTS = CONFIG["domain_lists"]
 PROFILE = "sr_top500_banlist_ad.conf"
-OUTPUT = Path(__file__).resolve().with_name(PROFILE)
-UPDATE_URL = f"https://raw.githubusercontent.com/wasting2806/routekit/main/{PROFILE}"
-ROUTES = ("10.10.10.30/32", "192.168.1.0/24")
-EXCLUSIONS_TO_REMOVE = {"10.0.0.0/8", "192.168.0.0/16"}
+OUTPUT = ROOT / PROFILE
+HOST = CONFIG["update_host"]
+if len(HOST) > 253 or "." not in HOST or any(
+    not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in HOST.split(".")
+):
+    raise ValueError("Expected a single public DNS hostname")
+UPDATE_URL = f"https://{HOST}/{PROFILE}"
+ROUTES = [str(ipaddress.ip_network(r)) for r in CONFIG["routes"]]
+EXCLUSIONS_TO_REMOVE = {str(ipaddress.ip_network(r)) for r in CONFIG["remove_exclusions"]}
+if not ROUTES or not DOMAIN_LISTS or len(set(ROUTES)) != len(ROUTES):
+    raise ValueError("Missing or duplicate routing inputs")
 RULES = [f"IP-CIDR,{network},TAILSCALE,no-resolve" for network in ROUTES]
-DOMAIN_LICENSE = Path(__file__).resolve().parent / "licenses" / "v2fly-MIT.txt"
+DOMAIN_LICENSE = ROOT / "licenses" / "v2fly-MIT.txt"
 
 
-def section(lines, name):
-    positions = [i for i, line in enumerate(lines) if line.strip() == f"[{name}]"]
-    if len(positions) != 1:
-        raise ValueError(f"Expected exactly one [{name}] section")
-    start = positions[0] + 1
-    end = next((i for i in range(start, len(lines)) if lines[i].startswith("[")), len(lines))
-    return start, end
+def sections(text):
+    blocks = {"": []}
+    name = ""
+    for line in text.splitlines():
+        if line.lstrip().startswith("["):
+            name = line.strip()
+            if name in blocks or name not in {"[General]", "[Rule]", "[URL Rewrite]", "[MITM]"}:
+                raise ValueError("Unexpected or duplicate section")
+            blocks[name] = []
+        if "=" in line and line.partition("=")[0].strip().lower() in {"ca-p12", "ca-passphrase"}:
+            raise ValueError("Do not distribute certificates or certificate passwords")
+        blocks[name].append(line)
+    if not {"[General]", "[Rule]"} <= blocks.keys():
+        raise ValueError("Missing General or Rule section")
+    return blocks
 
 
 def assignment(lines, key):
-    start, end = section(lines, "General")
-    matches = [i for i in range(start, end) if lines[i].split("=", 1)[0].strip() == key]
-    if len(matches) != 1:
+    matches = [i for i, line in enumerate(lines) if line.partition("=")[0].strip() == key]
+    if len(matches) != 1 or "=" not in lines[matches[0]]:
         raise ValueError(f"Expected exactly one {key} setting")
     i = matches[0]
-    return i, lines[i].split("=", 1)[1].strip()
+    return i, lines[i].partition("=")[2].strip()
 
 
 def validate(text):
-    lines = text.splitlines()
-    start, end = section(lines, "Rule")
-    active = [line.strip() for line in lines[start:end] if line.strip() and not line.lstrip().startswith("#")]
-    if active[:len(RULES)] != RULES or any(active.count(rule) != 1 for rule in RULES):
-        raise ValueError("Required Tailscale rules must occur once, before upstream rules")
+    blocks = sections(text)
+    active = [line.strip() for line in blocks["[Rule]"][1:] if line.strip() and not line.lstrip().startswith("#")]
+    if active[:len(RULES)] != RULES:
+        raise ValueError("Required Tailscale rules must occur before upstream rules")
     if len(active) < 1000 or active[-1].lower() != "final,direct" or sum(line.upper().startswith("FINAL,") for line in active) != 1:
         raise ValueError("Upstream rules are truncated or their final policy changed")
     if len(active) != len(set(active)):
         raise ValueError("Duplicate rules remain")
-    allowed_sections = {"[General]", "[Rule]", "[URL Rewrite]", "[MITM]"}
-    if any(line.strip().startswith("[") and line.strip() not in allowed_sections for line in lines):
-        raise ValueError("Unexpected upstream section; review before publishing")
-    if any(line.split("=", 1)[0].strip().lower() in {"ca-p12", "ca-passphrase"} for line in lines):
-        raise ValueError("Do not distribute certificates or certificate passwords")
-    _, bypass = assignment(lines, "bypass-tun")
+    _, bypass = assignment(blocks["[General]"], "bypass-tun")
     excluded = [ipaddress.ip_network(item.strip()) for item in bypass.split(",")]
     for route in map(ipaddress.ip_network, ROUTES):
         if any(route.version == network.version and route.overlaps(network) for network in excluded):
             raise ValueError(f"A TUN exclusion still covers {route}")
-    if assignment(lines, "update-url")[1] != UPDATE_URL:
+    if assignment(blocks["[General]"], "update-url")[1] != UPDATE_URL:
         raise ValueError("Updates must use this customized profile")
 
 
 def merge_rules(lines, extra):
     """Keep first-match behavior; add only uncovered domains before FINAL."""
-    start, end = section(lines, "Rule")
-    unique, seen = [], set()
+    unique, seen = [lines[0]], set()
     covered = {"DOMAIN": set(), "DOMAIN-SUFFIX": set(), "DOMAIN-KEYWORD": set()}
     duplicates = 0
-    for line in lines[start:end]:
+    for line in chain(RULES, lines[1:]):
         rule = line.strip()
         if rule and not rule.startswith("#"):
             if rule in seen:
@@ -94,25 +104,22 @@ def merge_rules(lines, extra):
         raise ValueError("Upstream FINAL policy changed")
     if additions:
         unique[final[0]:final[0]] = ["# Routekit: additional AI and GitHub domains", *additions, ""]
-    lines[start:end] = unique
+    lines[:] = unique
     return duplicates, len(additions)
 
 
 def customize(text, revision, extra=(), provenance=()):
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Invalid upstream commit")
-    lines = text.splitlines()
-    section(lines, "Rule")
-    index, bypass = assignment(lines, "bypass-tun")
+    blocks = sections(text)
+    general = blocks["[General]"]
+    index, bypass = assignment(general, "bypass-tun")
     entries = [item.strip() for item in bypass.split(",")]
-    lines[index] = "bypass-tun = " + ",".join(item for item in entries if item not in EXCLUSIONS_TO_REMOVE)
-    start, end = section(lines, "General")
-    if any(line.split("=", 1)[0].strip() in {"update-url", "tun-excluded-routes"} for line in lines[start:end]):
+    general[index] = "bypass-tun = " + ",".join(item for item in entries if item not in EXCLUSIONS_TO_REMOVE)
+    if any(line.partition("=")[0].strip() in {"update-url", "tun-excluded-routes"} for line in general):
         raise ValueError("Upstream update/exclusion format changed; review before publishing")
-    lines.insert(start, "update-url = " + UPDATE_URL)
-    start, _ = section(lines, "Rule")
-    lines[start:start] = RULES
-    duplicates, added = merge_rules(lines, extra)
+    general.insert(1, "update-url = " + UPDATE_URL)
+    duplicates, added = merge_rules(blocks["[Rule]"], extra)
     header = [
         "# Routekit: sr_top500_banlist_ad with Tailscale, AI and GitHub routing",
         f"# Upstream: https://github.com/{UPSTREAM}/blob/{revision}/{PROFILE}",
@@ -124,7 +131,7 @@ def customize(text, revision, extra=(), provenance=()):
         *provenance,
         "",
     ]
-    result = "\n".join(header + lines) + "\n"
+    result = "\n".join(chain(header, *blocks.values())) + "\n"
     validate(result)
     return result
 
@@ -210,18 +217,20 @@ def load_domains(revision):
 
 
 def refresh():
+    if not OUTPUT.is_file():
+        raise ValueError("Provide the last verified profile before refreshing")
+    previous_size = len(OUTPUT.read_text(encoding="utf-8").splitlines())
     revision = current_revision(UPSTREAM, "release")
     source = fetch(f"https://raw.githubusercontent.com/{UPSTREAM}/{revision}/{PROFILE}")
     extra, provenance = load_domains(current_revision(DOMAIN_UPSTREAM, "master"))
     result = customize(source, revision, extra, provenance)
-    if OUTPUT.exists():
-        previous_size = len(OUTPUT.read_text(encoding="utf-8").splitlines())
-        if not previous_size * 0.8 <= len(result.splitlines()) <= previous_size * 1.25:
-            raise ValueError("Profile size changed substantially; review before publishing")
+    size = len(result.splitlines())
+    if not previous_size * 0.8 <= size <= previous_size * 1.25:
+        raise ValueError("Profile size changed substantially; review before publishing")
     temporary = OUTPUT.with_suffix(".tmp")
     temporary.write_text(result, encoding="utf-8")
     temporary.replace(OUTPUT)
-    print(f"Updated from {revision}; {len(result.splitlines())} lines")
+    print(f"Updated from {revision}; {size} lines")
 
 
 def main():
