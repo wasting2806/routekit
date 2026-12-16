@@ -7,7 +7,7 @@ IP-CIDR,10.10.10.30/32,TAILSCALE,no-resolve
 IP-CIDR,192.168.1.0/24,TAILSCALE,no-resolve
 ```
 
-从 `bypass-tun` 移除覆盖它们的 `10.0.0.0/8`、`192.168.0.0/16`，更新地址指向本仓库。除此之外的 General 配置、URL Rewrite、MITM 设置保持原样，`skip-proxy` 不改。配置不存储节点订阅、密码、证书或 Tailscale 认证密钥。公开发布时，上面的内网路由地址也会公开；它们不包含访问凭据。
+从 `bypass-tun` 移除覆盖它们的 `10.0.0.0/8`、`192.168.0.0/16`，更新域名由 [profile.json](profile.json) 的 `update_host` 定义。除此之外的 General 配置、URL Rewrite、MITM 设置保持原样，`skip-proxy` 不改。配置不存储节点订阅、密码、证书或 Tailscale 认证密钥。公开发布时，上面的内网路由地址也会公开；它们不包含访问凭据。
 
 ## 整合范围
 
@@ -28,20 +28,20 @@ IP-CIDR,192.168.1.0/24,TAILSCALE,no-resolve
 在 Shadowrocket 的配置页面添加以下远程配置，下载后选择使用：
 
 ```text
-https://raw.githubusercontent.com/wasting2806/routekit/main/sr_top500_banlist_ad.conf
+https://rules.577748.xyz/sr_top500_banlist_ad.conf
 ```
 
 保留手机已有代理节点，开启已登录的 Tailscale；若当前版本有“使用 Tailscale 子网”，需启用。重新连接 VPN，再用 Termius 连接 operator 的 `10.10.10.30:22` 或 J1900 后方已有授权的设备。
 
-后续在这份远程配置上更新，地址固定指向 Routekit。仓库自动生成新版本后，手机仍需下载更新；可使用客户端提供的远程配置自动更新选项，或手动点更新。仓库定时任务不会主动修改手机上的配置。
+使用旧链接的手机请把远程地址改成上面的 HTTPS 地址，点更新并确认下载成功。仓库根目录只保留经审核的恢复基线，不再接收每日更新。客户端可以开启自动更新。
 
 分流规则不扩大 tailnet 或网关防火墙权限。当前手机的 J1900 侧授权为 `192.168.1.81:22`；子网内其他访问仍需对应服务的准入。不要将存储地址 `10.10.20.30` 用作手机 SSH 目标。
 
 ## 更新与验证
 
-GitHub Actions 每天 UTC 01:23（北京时间 09:23）以及手动触发时，取得基础上游 release 和域名上游 master 的当前提交，再从各自固定提交下载配置与域名文件。生成文件头记录提交、每个源文件的 SHA-256、原作者、修改范围与 MIT 许可全文。完整生成、校验成功才原子替换本地文件并提交；任一下载、许可证、格式或校验异常都会中止，保留上一版。行数相对上一版减少超过 20% 或增加超过 25% 也会停下，需人工审查上游变化。
+GitHub Actions 按 UTC 01:23 定时构建，实际执行可能延迟。手动更新使用同一工作流。每日任务先校验线上版本，再按固定上游提交下载和合并。下载、许可、格式或校验失败时保留线上版本。相对基线减少超过 20% 或增加超过 25% 的变更需要复核。
 
-工作流仅使用标准 GitHub 托管运行器；[公开仓库可免费运行](https://docs.github.com/en/billing/concepts/product-billing/github-actions)，不需要部署服务器或添加密钥。GitHub 定时任务可能延迟，且[公开仓库连续 60 天无活动时可能自动停用定时任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)；日常上游同步通常会产生提交，但并非永久运行保证。查看 Actions 的实际结果；停用后可重新启用并手动运行。
+只上传校验后的规则文件。GitHub Pages 提供源站，Cloudflare 提供唯一正式域名。工作流不提交生成物，不需要 Cloudflare 密钥。更换域名时先验证 DNS 和证书，再修改 `profile.json` 并更新恢复基线与手机入口。定期检查 [工作流](https://github.com/wasting2806/routekit/actions/workflows/update.yml) 是否仍在运行。
 
 Python 3.10+ 标准库，无第三方依赖。离线检查：
 
@@ -50,13 +50,13 @@ python3 -m unittest -v
 python3 update.py
 ```
 
-联网更新只改本地生成文件，不自动推送：
+临时检出中执行联网更新，只改本地文件。不要把每日生成物提交到主分支。
 
 ```bash
 python3 update.py --update
 ```
 
-验证涵盖定制规则优先级、TUN 排除项、更新地址、源格式、域名展开与去重、拒绝规则优先级，以及失败时上一版不被覆盖；手机真实连通性需在导入后验证。恢复时先禁用更新工作流，避免下一次定时任务重新生成；再用 Git revert 撤销具体生成文件的更新并重新下载，或在手机切回保留的原配置。修正生成逻辑并验证后可重新启用工作流。
+验证涵盖定制规则优先级、TUN 排除项、更新地址、源格式、域名展开与去重、拒绝规则优先级，以及失败时上一版不被覆盖；手机真实连通性需在导入后验证。恢复时先验证仓库基线，手动触发同一工作流并勾选 `restore`，确认 HTTPS 下载内容与基线一致，再暂停工作流调查故障。修正后再启用每日更新。
 
 本项目采用 engineering-standard 1.0.0，固定提交 `09f93fd9415b0ddeaec8843273cbaf3d8772c603`；主仓为 GitHub `wasting2806/routekit`，开发目录为 `~/src/routekit`。上游按只读版本取得，不向上游推送。
 
